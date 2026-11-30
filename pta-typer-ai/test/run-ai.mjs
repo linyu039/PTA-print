@@ -10,6 +10,7 @@ const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const PORT = 9350;
 const MOCK = new URL('./mock-pta.html', import.meta.url).href;
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'pta-ai-'));
+const WANT_VER = 'v' + JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8')).version;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let pass = 0, fail = 0;
@@ -72,7 +73,7 @@ async function main() {
     const hasAI = await evaluate(`!!document.getElementById('pta-typer-host').shadowRoot.getElementById('btnAI')`);
     check('有「AI 解题」按钮', hasAI);
     const ver = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.querySelector('.ver').textContent`);
-    check('版本号是 v1.2.0', ver === 'v1.2.0', ver);
+    check(`版本号是 ${WANT_VER}`, ver === WANT_VER, ver);
 
     /* ---------- 2. 抓题 ---------- */
     console.log('\n[2] 抓题');
@@ -113,7 +114,9 @@ async function main() {
     `);
     await sleep(200);
     const savedCfg = await evaluate(`window.__PTA_TYPER__.aiCfg()`);
-    check('配置已保存进内存', savedCfg.apiKey === 'sk-mock-1234567890', JSON.stringify(savedCfg));
+    check('配置已保存进内存', savedCfg.hasKey === true, JSON.stringify(savedCfg));
+    check('调试接口不回传明文 Key', !('apiKey' in savedCfg) && /^sk-\*+/.test(String(savedCfg.keyHint || '')), JSON.stringify(savedCfg));
+    check('Key 不回填进输入框', (await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('aiKey').value`)) === '');
     check('storage 里也有', await evaluate(`(window.__MOCK_AI_CFG__||{}).apiKey === 'sk-mock-1234567890'`));
 
     await evaluate(`window.__aiSawProblem = false;`);
@@ -130,7 +133,7 @@ async function main() {
     check('prompt 含题面原文', msgBody.includes('输入格式') && msgBody.includes('7385'));
     check('prompt 含标题', /时间转换器/.test(msgBody));
     const sysMsg = await evaluate(`window.__lastAI.messages[0].content`);
-    check('system 里要求只输出代码', /只输出 Python 代码/.test(sysMsg));
+    check('system 里要求只输出代码', /只输出 Python 3 代码/.test(sysMsg));
     check('system 里要求不要提示语', /不要输出任何提示语/.test(sysMsg));
 
     const logText2 = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('log').innerText`);
@@ -145,6 +148,20 @@ async function main() {
     const logText3 = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('log').innerText`);
     check('报出了调用失败', /调用失败/.test(logText3));
     check('提示检查 Key', /Key 不对|检查「AI 设置」/.test(logText3));
+
+    /* ---------- 5.5 中断请求 ---------- */
+    console.log('\n[5.5] 中断请求');
+    await evaluate(`window.__MOCK_AI_FAIL__ = false; window.__MOCK_AI_DELAY__ = 1500; true;`);
+    // 不要 await solve 的返回：它要等模型回包，而我们要在中途踩刹车
+    await evaluate(`(() => { window.__PTA_TYPER__.solve(false); return true; })()`);
+    await sleep(250);
+    const aborted = await evaluate(`window.__PTA_TYPER__.abortAI()`);
+    check('中断请求发出去了', aborted === true, String(aborted));
+    const gotAbortLog = await until(`/已中断/.test(document.getElementById('pta-typer-host').shadowRoot.getElementById('log').innerText)`, 6000);
+    check('日志显示已中断', gotAbortLog);
+    const busyCleared = await until(`window.__PTA_TYPER__.state().aiBusy === false`, 6000);
+    check('中断后状态复位', busyCleared);
+    await evaluate(`window.__MOCK_AI_DELAY__ = 0; window.__MOCK_AI_ABORTED = false; true;`);
 
     /* ---------- 6. cleanCode 各种脏输出 ---------- */
     console.log('\n[6] 清洗模型输出');
@@ -164,6 +181,74 @@ async function main() {
 
     check('looksLikeCode 认得正常代码', await evaluate(`window.__PTA_TYPER__.looksLikeCode('n = int(input())\\nprint(n * 2)')`));
     check('looksLikeCode 拒掉纯文字', !(await evaluate(`window.__PTA_TYPER__.looksLikeCode('这题很简单，你只要把输入乘以二就可以了。')`)));
+
+    /* ---------- 7. 语言识别 ---------- */
+    console.log('\n[7] 语言识别');
+    const langOptCount = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('langPick').options.length`);
+    check('面板里有语言下拉，选项 ≥ 40', langOptCount >= 40, 'count=' + langOptCount);
+    check('下拉默认「自动识别」', await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('langPick').value`) === 'auto');
+
+    const defaultLang = await evaluate(`window.__PTA_TYPER__.detectLang().lang.key`);
+    check('默认按页面下拉识别成 python3', defaultLang === 'python3', defaultLang);
+
+    const langs = [
+      ['C (gcc)', 'c'],
+      ['C++ (g++)', 'cpp'],
+      ['Java (javac)', 'java'],
+      ['C# (mono)', 'csharp'],
+      ['Go (golang)', 'go'],
+      ['JavaScript (node)', 'javascript'],
+      ['Kotlin (kotlinc)', 'kotlin'],
+      ['Rust (rustc)', 'rust'],
+      ['Pascal (fpc)', 'pascal'],
+      ['Python (python3)', 'python3']
+    ];
+    for (const [label, key] of langs) {
+      await evaluate(`(() => { const it = document.getElementById('langItem'); it.setAttribute('title', ${JSON.stringify(label)}); it.textContent = ${JSON.stringify(label)}; })()`);
+      const got = await evaluate(`window.__PTA_TYPER__.detectLang().lang.key`);
+      check(`下拉显示「${label}」→ ${key}`, got === key, got);
+    }
+
+    // 切回 C++，验证 prompt 跟着变
+    await evaluate(`(() => { const it = document.getElementById('langItem'); it.setAttribute('title', 'C++ (g++)'); it.textContent = 'C++ (g++)'; })()`);
+    await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('code').value = '';`);
+    await evaluate(`window.__PTA_TYPER__.solve(false)`);
+    await until(`document.getElementById('pta-typer-host').shadowRoot.getElementById('code').value.length > 5`);
+    const cppSys = await evaluate(`window.__lastAI.messages[0].content`);
+    check('C++ 的 system 提到 C++', /C\+\+/.test(cppSys));
+    check('C++ 要求 bits/stdc++.h', /bits\/stdc\+\+\.h/.test(cppSys));
+    check('C++ 不再要求 Python', !/只输出 Python 3 代码/.test(cppSys));
+    const logCpp = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('log').innerText`);
+    check('日志打了语言', /语言 C\+\+/.test(logCpp));
+
+    // 手动锁死语言：面板下拉选 Rust，页面下拉仍显示 C++，也必须按 Rust 走
+    await evaluate(`(() => {
+      const s = document.getElementById('pta-typer-host').shadowRoot.getElementById('langPick');
+      s.value = 'rust';
+      s.dispatchEvent(new Event('change'));
+      return true;
+    })()`);
+    check('手动语言写进了配置', await evaluate(`window.__PTA_TYPER__.aiCfg().lang`) === 'rust');
+    check('手动语言压过页面下拉', await evaluate(`window.__PTA_TYPER__.detectLang().lang.key`) === 'rust');
+    await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('code').value = '';`);
+    await evaluate(`window.__PTA_TYPER__.solve(false)`);
+    await until(`document.getElementById('pta-typer-host').shadowRoot.getElementById('code').value.length > 5`);
+    const rustSys = await evaluate(`window.__lastAI.messages[0].content`);
+    check('锁死 Rust 后 prompt 写 Rust', /Rust/.test(rustSys) && /fn main/.test(rustSys));
+    // 复位成自动，避免影响后面的断言
+    await evaluate(`(() => {
+      const s = document.getElementById('pta-typer-host').shadowRoot.getElementById('langPick');
+      s.value = 'auto';
+      s.dispatchEvent(new Event('change'));
+      return true;
+    })()`);
+
+    check('matchLang 认 C 不误判 C++', await evaluate(`(window.__PTA_TYPER__.matchLang('C (gcc)')||{}).key`) === 'c'
+      && await evaluate(`(window.__PTA_TYPER__.matchLang('C++ (g++)')||{}).key`) === 'cpp');
+    check('matchLang 认 C# 不误判 C', await evaluate(`(window.__PTA_TYPER__.matchLang('C# (mono)')||{}).key`) === 'csharp');
+    check('looksLikeCode 认 C++', await evaluate(`window.__PTA_TYPER__.looksLikeCode('#include <bits/stdc++.h>\\nint main() { std::cout << 1; return 0; }', 'cpp')`));
+    check('looksLikeCode 按 Python 判不算 C++', !(await evaluate(`window.__PTA_TYPER__.looksLikeCode('#include <bits/stdc++.h>\\nint main() { std::cout << 1; return 0; }', 'python3')`)));
+    check('looksLikeCode 认 Java', await evaluate(`window.__PTA_TYPER__.looksLikeCode('public class Main {\\n  public static void main(String[] a) { System.out.print(1); }\\n}', 'java')`));
 
   } finally {
     try { ws && ws.close(); } catch (_) {}

@@ -48,6 +48,11 @@
 
   <div class="card">
     <div class="editor-shell">
+      <div class="ant-select" id="langSelect" style="margin-bottom:6px">
+        <div class="ant-select-selector">
+          <span class="ant-select-selection-item" id="langItem" title="Python (python3)">Python (python3)</span>
+        </div>
+      </div>
       <div class="CodeMirror" id="cm">
         <div class="gutter" id="gutter">1</div>
         <div class="CodeMirror-code">
@@ -91,12 +96,21 @@ window.chrome = window.chrome || {};
 chrome.runtime = {
   id: 'mock-extension-id',
   lastError: null,
-  getManifest: () => ({ version: '1.2.1-mock' }),
+  getManifest: () => ({ version: '1.3.0-mock' }),
   sendMessage: (msg, cb) => {
     const done = (res) => setTimeout(() => cb && cb(res), 1);
     if (!msg) return done({ ok: false });
 
-    if (msg.type === 'PTA_PING') return done({ ok: true, data: 'pong' });
+    if (msg.type === 'PTA_PING') {
+      return done({
+        ok: true,
+        data: 'pong',
+        features: {
+          cdp: !(/no-cdp/.test(location.search) || /no-cdp/.test(location.hash)),
+          browser: window.__MOCK_BROWSER__ || 'Mock'
+        }
+      });
+    }
 
     if (msg.type === 'PTA_AI') {
       window.__lastAI = msg;
@@ -106,7 +120,33 @@ chrome.runtime = {
       window.__aiSawProblem = hasProblem;
       const code = window.__MOCK_AI_CODE__ ||
         '```python\ntotal = int(input())\nh, rest = divmod(total, 3600)\nm, s = divmod(rest, 60)\nprint(h, m, s)\n```';
-      return done({ ok: true, data: code, model: msg.cfg && msg.cfg.model });
+      const reply = () => {
+        if (window.__MOCK_AI_ABORTED) {
+          window.__MOCK_AI_ABORTED = false;
+          return done({ ok: false, error: '已中断（你点了停止）', aborted: true });
+        }
+        done({ ok: true, data: code, model: msg.cfg && msg.cfg.model });
+      };
+      if (window.__MOCK_AI_DELAY__) return setTimeout(reply, window.__MOCK_AI_DELAY__);
+      return reply();
+    }
+
+    if (msg.type === 'PTA_AI_ABORT') {
+      window.__MOCK_AI_ABORTED = true;
+      window.__lastAIAbort = msg.reqId;
+      return done({ ok: true, aborted: true });
+    }
+
+    if (msg.type === 'PTA_TYPE_BATCH') {
+      try {
+        if (window.__MOCK_BATCH_FAIL__) {
+          return done({ ok: false, done: 0, error: 'Debugger is not attached to the tab' });
+        }
+        mockKey({ ch: String(msg.chars || '') });
+        window.__batchCalls = (window.__batchCalls || 0) + 1;
+        done({ ok: true, done: String(msg.chars || '').length });
+      } catch (e) { done({ ok: false, done: 0, error: String(e.message || e) }); }
+      return;
     }
 
     if (msg.type === 'PTA_CLICK') {
@@ -140,6 +180,25 @@ chrome.storage = {
     set: (v, cb) => {
       if (v && v.ai) window.__MOCK_AI_CFG__ = v.ai;
       window.__stored = Object.assign(window.__stored || {}, v);
+      cb && cb();
+    },
+    remove: (k, cb) => {
+      if (k === 'ai') window.__MOCK_AI_CFG__ = null;
+      cb && cb();
+    }
+  },
+  session: {
+    get: (k, cb) => {
+      const out = {};
+      if (window.__MOCK_AI_SESSION__) out.ai = window.__MOCK_AI_SESSION__;
+      cb(out);
+    },
+    set: (v, cb) => {
+      if (v && v.ai) window.__MOCK_AI_SESSION__ = v.ai;
+      cb && cb();
+    },
+    remove: (k, cb) => {
+      window.__MOCK_AI_SESSION__ = null;
       cb && cb();
     }
   }
@@ -395,6 +454,7 @@ window.__MOCK = {
 syncView();
 </script>
 
+<script src="../lang.js"></script>
 <script src="../content.js"></script>
 </body>
 </html>

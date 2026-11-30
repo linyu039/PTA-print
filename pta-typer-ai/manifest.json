@@ -1,18 +1,20 @@
 {
   "manifest_version": 3,
   "name": "PTA 键盘输入模拟",
-  "version": "1.2.1",
-  "description": "AI 识别题目自动生成 Python 代码，再按真人打字节奏逐字符输入 PTA 编辑器，不触发任何粘贴事件。",
+  "version": "1.5.0",
+  "minimum_chrome_version": "116",
+  "description": "AI 读出题目并按当前判题语言（C/C++/Java/Python/Go/Rust 等 40 多种）生成代码，再用真实键盘事件逐字符输入 PTA 编辑器。兼容 Chrome / Edge 等 Chromium 浏览器，其他浏览器自动降级。",
   "permissions": ["debugger", "storage", "scripting"],
   "host_permissions": [
     "https://pintia.cn/*",
     "https://*.pintia.cn/*",
     "https://api.deepseek.com/*",
-    "https://*.deepseek.com/*",
+    "https://*.deepseek.com/*"
+  ],
+  "optional_host_permissions": [
     "https://*/*",
     "http://localhost/*",
-    "http://127.0.0.1/*",
-    "file:///*"
+    "http://127.0.0.1/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -21,12 +23,9 @@
     {
       "matches": [
         "https://pintia.cn/*",
-        "https://*.pintia.cn/*",
-        "http://localhost/*",
-        "http://127.0.0.1/*",
-        "file:///*"
+        "https://*.pintia.cn/*"
       ],
-      "js": ["content.js"],
+      "js": ["lang.js", "content.js"],
       "run_at": "document_idle"
     }
   ]

@@ -154,6 +154,42 @@ async function main() {
     const afterClear = await evaluate(`window.__MOCK.text`);
     check('清空代码区有效', afterClear === '', `还剩 ${afterClear.length} 字`);
 
+    /* ---------- 极速档：批量通道 ---------- */
+    const CODE2 = ['a, b = map(int, input().split())', 'print(a + b)'].join('\n');
+    await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('btnPace').click()`);
+    const speedName = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('sSpeed').textContent`);
+    check('已切到极速档', speedName === '极速', speedName);
+
+    await evaluate(`(() => {
+      const root = document.getElementById('pta-typer-host').shadowRoot;
+      root.getElementById('code').value = ${JSON.stringify(CODE2)};
+      window.__MOCK.reset();
+      window.__batchCalls = 0;
+      root.getElementById('btnRun').click();
+      return true;
+    })()`);
+
+    let running2 = true;
+    for (let i = 0; i < 200; i++) {
+      await sleep(150);
+      running2 = await evaluate(`window.__PTA_TYPER__.state().running`);
+      if (!running2) break;
+    }
+    check('批量通道跑完', !running2);
+    const got2 = await evaluate(`window.__MOCK.text`);
+    check('批量输入内容一致', got2 === CODE2, `\n---期望---\n${CODE2}\n---实际---\n${got2}`);
+    const batchCalls = await evaluate(`window.__batchCalls || 0`);
+    check('确实走了批量消息', batchCalls > 0, `batchCalls=${batchCalls}`);
+    check('批量通道零粘贴', (await evaluate(`window.__MOCK.paste`)) === 0);
+
+    // 切回标准档，避免影响后面的断言
+    for (let i = 0; i < 4; i++) {
+      const now = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('sSpeed').textContent`);
+      if (now === '标准') break;
+      await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('btnPace').click()`);
+    }
+    check('速度档能转回标准', (await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('sSpeed').textContent`)) === '标准');
+
     const logs = await evaluate(`document.getElementById('pta-typer-host').shadowRoot.getElementById('log').innerText`);
     check('日志里没有致命错误', !/✗ 出错/.test(logs), logs.split('\n').filter(l => l.includes('✗')).join(' / '));
     console.log('\n--- 面板日志 ---');

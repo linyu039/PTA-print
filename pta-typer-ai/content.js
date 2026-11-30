@@ -8,8 +8,21 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.1';
+  /* lang.js 必须先加载（manifest 里排在 content.js 前面）。
+     丢了它就等于没有语言规格，早点停下比后面满屏 undefined 好。 */
+  if (!window.PTA_LANG) {
+    console.error('[pta-typer] lang.js 没加载：请确认扩展目录里有 lang.js，且 manifest 的 content_scripts 先加载它');
+    return;
+  }
+
+  const VERSION = '1.5.0';
   const HOST_ID = 'pta-typer-host';
+
+  /* Chrome / Edge / Brave / Opera / 360 用的是 chrome.*；Firefox 两套都有。
+     统一成一个入口，别让某个浏览器缺 API 时整个脚本炸掉。 */
+  const EXT = (typeof chrome !== 'undefined' && chrome && chrome.runtime)
+    ? chrome
+    : ((typeof browser !== 'undefined' && browser) ? browser : chrome);
 
   const S = {
     running: false,
@@ -17,13 +30,25 @@
     speed: 1,
     lastText: '',
     typed: 0,
-    total: 0
+    total: 0,
+    compat: false,      // 没有 chrome.debugger 时走页面内输入
+    browserName: '',
+    aiReqId: '',
+    aiBusy: false
   };
 
   /* ---------- 小工具 ---------- */
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
   const rand = (a, b) => a + Math.random() * (b - a);
+
+  /* Key 只以掩码形式出现在日志和调试接口里 */
+  function maskKey(k) {
+    const s = String(k || '');
+    if (!s) return '';
+    if (s.length <= 8) return '****';
+    return s.slice(0, 3) + '****' + s.slice(-4);
+  }
 
   /* 发消息给后台。必须有超时：
      扩展刚重载、或 debugger 会话被浏览器掐掉时，
@@ -38,12 +63,12 @@
         resolve(v);
       };
       const timer = setTimeout(
-        () => finish({ ok: false, error: '后台 8 秒没响应（扩展可能刚重载过，刷新页面再试）' }),
+        () => finish({ ok: false, error: '后台 ' + Math.round((timeoutMs || 8000) / 1000) + ' 秒没响应（扩展可能刚重载过，刷新页面再试）' }),
         timeoutMs || 8000
       );
       try {
-        chrome.runtime.sendMessage(msg, (res) => {
-          const err = chrome.runtime.lastError;
+        EXT.runtime.sendMessage(msg, (res) => {
+          const err = EXT.runtime.lastError;
           if (err) finish({ ok: false, error: err.message });
           else finish(res || { ok: false, error: '没有响应' });
         });
@@ -59,6 +84,10 @@
      不重发的话整段输入就在那个字数上停住 —— 这正是
      「600 字打到 400 字就不动了」最常见的成因。 */
   async function keyOk(msg, tries) {
+    /* 兼容模式：这个浏览器没有 chrome.debugger（Firefox / Safari 等），
+       只能在页面里合成事件。isTrusted 是 false，但至少能跑完流程。 */
+    if (S.compat) return compatKey(msg);
+
     msg.type = 'PTA_KEY';
     msg.sentAt = Date.now();
     const n = tries || 3;
@@ -69,6 +98,113 @@
       if (i < n - 1) await sleep(180 + i * 220);
     }
     return last || { ok: false, error: '按键发不出去' };
+  }
+
+  /* ---------- 兼容输入通道（无 CDP 时） ---------- */
+
+  /* 优先 execCommand('insertText')：CodeMirror / Monaco / Ace 都监听它，
+     比自己改 value 更接近原生输入。不行再退到直接改 value + 派发 input。 */
+  function compatInsert(target, text) {
+    if (!target || !text) return false;
+    try {
+      if (document.execCommand && document.execCommand('insertText', false, text)) return true;
+    } catch (_) {}
+    if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+      const start = typeof target.selectionStart === 'number' ? target.selectionStart : (target.value || '').length;
+      const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
+      target.value = (target.value || '').slice(0, start) + text + (target.value || '').slice(end);
+      target.selectionStart = target.selectionEnd = start + text.length;
+      try {
+        target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      } catch (_) {
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    }
+    if (target.isContentEditable) {
+      target.textContent = (target.textContent || '') + text;
+      try {
+        target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      } catch (_) {
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /* 兼容模式下的导航/删除：只能对 textarea 的 selectionStart 做文章 */
+  function compatNav(t, key, times) {
+    const n = Math.max(1, times | 0);
+    if (!t || (t.tagName !== 'TEXTAREA' && t.tagName !== 'INPUT')) return;
+    for (let i = 0; i < n; i++) {
+      const v = t.value || '';
+      let s = typeof t.selectionStart === 'number' ? t.selectionStart : v.length;
+      let e = typeof t.selectionEnd === 'number' ? t.selectionEnd : s;
+      if (key === 'Home' || key === 'CtrlHome') {
+        s = e = key === 'CtrlHome' ? 0 : (v.lastIndexOf('\n', s - 1) + 1);
+      } else if (key === 'End' || key === 'CtrlEnd') {
+        const nl = v.indexOf('\n', s);
+        s = e = key === 'CtrlEnd' ? v.length : (nl < 0 ? v.length : nl);
+      } else if (key === 'ShiftEnd') {
+        const nl = v.indexOf('\n', s);
+        e = nl < 0 ? v.length : nl;
+      } else if (key === 'ShiftHome') {
+        s = v.lastIndexOf('\n', s - 1) + 1;
+      } else if (key === 'ArrowLeft') {
+        s = e = Math.max(0, s - 1);
+      } else if (key === 'ArrowRight') {
+        s = e = Math.min(v.length, s + 1);
+      } else if (key === 'Delete') {
+        if (s === e && s < v.length) {
+          t.value = v.slice(0, s) + v.slice(s + 1);
+          t.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        continue;
+      } else if (key === 'Backspace') {
+        if (s === e && s > 0) {
+          t.value = v.slice(0, s - 1) + v.slice(s);
+          s = e = s - 1;
+          t.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        continue;
+      }
+      t.selectionStart = s;
+      t.selectionEnd = e;
+    }
+  }
+
+  async function compatKey(msg) {
+    const t = focusTarget(findEditor());
+    if (!t) return { ok: false, error: '找不到可以输入的编辑器' };
+    try { t.focus(); } catch (_) {}
+
+    if (msg.key === 'CtrlA') {
+      if (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') {
+        t.selectionStart = 0;
+        t.selectionEnd = (t.value || '').length;
+        return { ok: true };
+      }
+      const range = document.createRange();
+      range.selectNodeContents(t);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return { ok: true };
+    }
+    if (msg.key && /^(Home|End|CtrlHome|CtrlEnd|ShiftEnd|ShiftHome|ArrowLeft|ArrowRight|Delete|Backspace)$/.test(msg.key)) {
+      compatNav(t, msg.key, msg.times || 1);
+      return { ok: true };
+    }
+    if (msg.key === 'Enter') return compatInsert(t, '\n') ? { ok: true } : { ok: false, error: '插不进换行' };
+    if (msg.key === 'Tab') return compatInsert(t, '\t') ? { ok: true } : { ok: false, error: '插不进 Tab' };
+    if (typeof msg.text === 'string') return compatInsert(t, msg.text) ? { ok: true } : { ok: false, error: '插不进文本' };
+    if (msg.ch) {
+      for (const c of String(msg.ch)) {
+        if (!compatInsert(t, c)) return { ok: false, error: '插不进文本' };
+      }
+    }
+    return { ok: true };
   }
 
   /* ---------- 编辑器定位 ---------- */
@@ -116,19 +252,33 @@
     return el;
   }
 
+  /* CodeMirror 5 的实例：拿得到就能 O(1) 读行、读行数，
+     长代码输入时这是「越打越慢」和「一直很快」的分水岭。 */
+  function cmInstance(el) {
+    try {
+      const wrap = el && el.closest && el.closest('.CodeMirror');
+      if (wrap && wrap.CodeMirror) return wrap.CodeMirror;
+      const cmEl = document.querySelector('.CodeMirror');
+      if (cmEl && cmEl.CodeMirror) return cmEl.CodeMirror;
+    } catch (_) {}
+    return null;
+  }
+
+  function lineCount(el) {
+    const cm = cmInstance(el);
+    if (cm && typeof cm.lineCount === 'function') {
+      try { return cm.lineCount(); } catch (_) {}
+    }
+    return editorText(el).split('\n').length;
+  }
+
   /* 读编辑器里的完整内容。CodeMirror 有实例就直接 getValue，
      那是唯一准确的方式 —— 它的 textarea 里永远只有一行。 */
   function editorText(el) {
     if (!el) return '';
     try {
-      const wrap = el.closest && el.closest('.CodeMirror');
-      if (wrap && wrap.CodeMirror && typeof wrap.CodeMirror.getValue === 'function') {
-        return wrap.CodeMirror.getValue();
-      }
-      const cmEl = document.querySelector('.CodeMirror');
-      if (cmEl && cmEl.CodeMirror && typeof cmEl.CodeMirror.getValue === 'function') {
-        return cmEl.CodeMirror.getValue();
-      }
+      const cm = cmInstance(el);
+      if (cm && typeof cm.getValue === 'function') return cm.getValue();
       if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return el.value || '';
       if (el.isContentEditable) return el.innerText || '';
       const inner = el.querySelector && el.querySelector('[contenteditable="true"]');
@@ -272,8 +422,7 @@
   /* 读光标所在那一行的完整文字 */
   function cursorLine(raw) {
     try {
-      const wrap = raw && raw.closest && raw.closest('.CodeMirror');
-      const cm = (wrap && wrap.CodeMirror) || (document.querySelector('.CodeMirror') || {}).CodeMirror;
+      const cm = cmInstance(raw);
       if (cm && typeof cm.getCursor === 'function' && typeof cm.getLine === 'function') {
         const cur = cm.getCursor();
         return cm.getLine(cur.line) || '';
@@ -295,8 +444,7 @@
      只同步视口附近的内容，位置跟真实文档对不上。 */
   function lineAt(raw, i) {
     try {
-      const wrap = raw && raw.closest && raw.closest('.CodeMirror');
-      const cm = (wrap && wrap.CodeMirror) || (document.querySelector('.CodeMirror') || {}).CodeMirror;
+      const cm = cmInstance(raw);
       if (cm && typeof cm.getLine === 'function' && typeof i === 'number') {
         const v = cm.getLine(i);
         if (typeof v === 'string') return v;
@@ -314,7 +462,7 @@
      结果就是 else: 粘到上一行末尾变成 `n //= 2  else:`。
      判据很简单：整篇的行数有没有 +1。没有就再按一次。 */
   async function pressEnter(raw) {
-    const count = () => editorText(raw).split('\n').length;
+    const count = () => lineCount(raw);
     const before = count();
     for (let i = 0; i < 3; i++) {
       const r = await keyOk({ key: 'Enter' });
@@ -416,6 +564,24 @@
 
   /* ---------- 输入主流程 ---------- */
 
+  /* 批量通道：一条消息打一小段。CDP 事件仍然逐个发（isTrusted 不变），
+     省掉的只是「每个字符一次消息往返」——长代码能快好几倍。
+     返回 done 是已经打进去的字符数，断线重连后前端据此续打。 */
+  async function typeBatchLine(text, size) {
+    const chunk = Math.max(4, (size | 0) || 12);
+    let done = 0;
+    for (let i = 0; i < text.length; i += chunk) {
+      if (S.stopFlag) return { ok: false, stopped: true, done };
+      const part = text.slice(i, i + chunk);
+      const r = await send({ type: 'PTA_TYPE_BATCH', chars: part, delay: 5 }, 30000);
+      if (!r || r.ok === false) {
+        return { ok: false, error: (r && r.error) || '批量输入失败', done: done + ((r && r.done) || 0) };
+      }
+      done += part.length;
+    }
+    return { ok: true, done };
+  }
+
   async function typeCode(raw, code) {
     const target = focusTarget(raw);
     if (!target) { log('✗ 找不到可以打字的元素'); return false; }
@@ -425,7 +591,8 @@
       log('⚠ 点不进编辑器（focus 失败），先手动点一下代码区，再点开始');
       return false;
     }
-    log('✓ 已经聚焦到编辑器，开始逐字输入');
+    const sp = SPEEDS[speedIdx];
+    log(`✓ 已经聚焦到编辑器，开始输入（${sp.name}${sp.batch && !S.compat ? ` · 批量 ${sp.batch} 字/条` : ' · 逐字符'}）`);
 
     const clean = code.replace(/\r/g, '');
     const lines = clean.split('\n');
@@ -473,61 +640,84 @@
         if (delta !== 0) { indentFixed++; sent += delta; S.typed = sent; updateProgress(); }
       }
 
-      // 正文
-      for (let k = 0; k < body.length; k++) {
-        if (S.stopFlag) { log(`⏹ 手动停止，已输入 ${S.typed} / ${S.total} 字`); return false; }
+      /* 正文。极速/闪电档走批量通道：一条消息打一小段，CDP 事件照样逐个发，
+         省掉的只是「每个字符一次消息往返」。标准/快速档仍逐字符，
+         这样能当场发现编辑器把空格插成两个。 */
+      const speedConf = SPEEDS[speedIdx];
+      const useBatch = speedConf.batch > 0 && !S.compat && body.length > 0;
 
-        /* 每 25 个字复查一次焦点。
-           焦点被别的东西抢走（点面板、切窗口、PTA 自己弹提示）之后，
-           键盘事件就打不到编辑器里了，字会跑到别处去 —— 这就是「串行」。 */
-        if (k > 0 && k % 25 === 0 && !focusHeld(raw)) {
-          log(`  ⚠ 焦点跑了（第 ${li + 1} 行第 ${k} 字），重新点回编辑器`);
-          if (!(await pinFocus(raw))) {
-            log(`✗ 抢不回焦点，已输入 ${sent} 字。手动点一下代码区，再点「开始输入」继续`);
-            failKey({ error: '焦点被抢走且抢不回来' }, sent);
-            return false;
-          }
+      if (useBatch) {
+        const r = await typeBatchLine(body, speedConf.batch);
+        if (!r.ok) {
+          sent += r.done || 0;
+          S.typed = sent; updateProgress();
+          if (r.stopped) { log(`⏹ 手动停止，已输入 ${S.typed} / ${S.total} 字`); return false; }
+          failKey(r, sent);
+          return false;
         }
+        sent += body.length;
+        S.typed = sent; updateProgress();
+        state.sinceBreath = 0;
+      } else {
+        const focusEvery = S.speed <= 0.25 ? 80 : 25;
+        for (let k = 0; k < body.length; k++) {
+          if (S.stopFlag) { log(`⏹ 手动停止，已输入 ${S.typed} / ${S.total} 字`); return false; }
 
-        const ch = body[k];
-        if (ch === ' ') state.spaceRun++; else state.spaceRun = 0;
-
-        if (ch === ' ') {
-          // 空格照样逐按键打（整串插入会被 PTA 当成粘贴），
-          // 但打完立刻量这一行的长度：正常只多 1 个字符，
-          // 多 2 个就是被编辑器插成两个了，当场按 Backspace 删回去。
-          const before = lineAt(raw, li).length;
-          const r = await keyOk({ ch: ' ' });
-          if (r && r.ok === false) { failKey(r, sent); return false; }
-          await sleep(34);
-
-          const extra = lineAt(raw, li).length - before - 1;
-          if (extra > 0 && extra <= 3) {
-            for (let j = 0; j < extra; j++) {
-              await keyOk({ key: 'Backspace' });
-              await sleep(14);
+          /* 每 25（极速档 80）个字复查一次焦点。
+             焦点被别的东西抢走（点面板、切窗口、PTA 自己弹提示）之后，
+             键盘事件就打不到编辑器里了，字会跑到别处去 —— 这就是「串行」。 */
+          if (k > 0 && k % focusEvery === 0 && !focusHeld(raw)) {
+            log(`  ⚠ 焦点跑了（第 ${li + 1} 行第 ${k} 字），重新点回编辑器`);
+            if (!(await pinFocus(raw))) {
+              log(`✗ 抢不回焦点，已输入 ${sent} 字。手动点一下代码区，再点「开始输入」继续`);
+              failKey({ error: '焦点被抢走且抢不回来' }, sent);
+              return false;
             }
-            spaceFixed += extra;
-            log(`  空格被插成 ${extra + 1} 个，已回删 ${extra} 个`);
           }
-        } else {
-          const r = await keyOk({ ch });
-          if (r && r.ok === false) { failKey(r, sent); return false; }
-        }
 
-        sent++;
-        S.typed = sent;
-        updateProgress();
-        await sleep(charDelay(ch, state));
+          const ch = body[k];
+          if (ch === ' ') state.spaceRun++; else state.spaceRun = 0;
+
+          if (ch === ' ') {
+            /* 空格要防编辑器自动缩进把它插成两个。但只有行首那几十个空格
+               才可能被自动缩进碰到 —— 正文中间的空格不用每敲一个就读一遍全文，
+               那正是长代码「越打越慢」的元凶。 */
+            const checkSpace = k < 40;
+            const before = checkSpace ? lineAt(raw, li).length : 0;
+            const r = await keyOk({ ch: ' ' });
+            if (r && r.ok === false) { failKey(r, sent); return false; }
+            await sleep(34);
+
+            if (checkSpace) {
+              const extra = lineAt(raw, li).length - before - 1;
+              if (extra > 0 && extra <= 3) {
+                for (let j = 0; j < extra; j++) {
+                  await keyOk({ key: 'Backspace' });
+                  await sleep(14);
+                }
+                spaceFixed += extra;
+                log(`  空格被插成 ${extra + 1} 个，已回删 ${extra} 个`);
+              }
+            }
+          } else {
+            const r = await keyOk({ ch });
+            if (r && r.ok === false) { failKey(r, sent); return false; }
+          }
+
+          sent++;
+          S.typed = sent;
+          updateProgress();
+          await sleep(charDelay(ch, state));
+        }
       }
 
       // 这一行打完当场校验：内容和缩进都要对。不对就整行重写，
       // 免得错位一路带到后面几十行去。
-      await sleep(120);
+      await sleep(S.speed <= 0.25 ? 20 : 120);
 
       /* 看门狗：整篇字数有没有涨。
          连两次没涨就是按键已经打不进去了，别再傻等。 */
-      if (sent - lastCheck >= 40) {
+      if (sent - lastCheck >= (S.speed <= 0.25 ? 160 : 40)) {
         const nowLen = editorText(raw).replace(/\r/g, '').trimEnd().length;
         if (lastLen >= 0 && nowLen <= lastLen) {
           stuckTimes++;
@@ -781,28 +971,61 @@
     apiBase: 'https://api.deepseek.com/v1',
     apiKey: '',
     model: 'deepseek-chat',
-    temperature: 0.2
+    temperature: 0.2,
+    lang: 'auto',
+    remember: true,       // false → Key 只放 storage.session，关浏览器就没
+    timeoutMs: 90000
   };
 
   let aiCfg = Object.assign({}, AI_DEFAULT);
 
+  /* 读配置。优先 session（上次选了「不记住」时那里才有值），没有读 local。 */
   function loadAICfg() {
+    const merge = (saved) => {
+      aiCfg = Object.assign({}, AI_DEFAULT, saved || {});
+      return aiCfg;
+    };
     return new Promise((resolve) => {
+      const readLocal = () => {
+        try {
+          EXT.storage.local.get('ai', (v) => resolve(merge(v && v.ai)));
+        } catch (_) {
+          resolve(merge({}));
+        }
+      };
       try {
-        chrome.storage.local.get('ai', (v) => {
-          const saved = (v && v.ai) || {};
-          aiCfg = Object.assign({}, AI_DEFAULT, saved);
-          resolve(aiCfg);
-        });
-      } catch (_) {
-        resolve(aiCfg);
-      }
+        if (EXT.storage && EXT.storage.session && EXT.storage.session.get) {
+          EXT.storage.session.get('ai', (v) => {
+            const err = EXT.runtime && EXT.runtime.lastError;
+            if (!err && v && v.ai) resolve(merge(v.ai));
+            else readLocal();
+          });
+          return;
+        }
+      } catch (_) {}
+      readLocal();
     });
   }
 
+  /* 写配置。remember=false 时把 Key 放进 session（进程内存），local 里的旧值删掉。 */
   function saveAICfg(patch) {
     aiCfg = Object.assign({}, aiCfg, patch || {});
-    try { chrome.storage.local.set({ ai: aiCfg }); } catch (_) {}
+    const payload = { ai: aiCfg };
+    const remember = aiCfg.remember !== false;
+    try {
+      if (remember) {
+        EXT.storage.local.set(payload, () => {});
+        if (EXT.storage && EXT.storage.session && EXT.storage.session.remove) {
+          EXT.storage.session.remove('ai', () => {});
+        }
+      } else if (EXT.storage && EXT.storage.session && EXT.storage.session.set) {
+        EXT.storage.session.set(payload, () => {});
+        if (EXT.storage.local.remove) EXT.storage.local.remove('ai', () => {});
+      } else {
+        /* 浏览器没有 storage.session：只能落 local，但界面会标明 */
+        EXT.storage.local.set(payload, () => {});
+      }
+    } catch (_) {}
     return aiCfg;
   }
 
@@ -852,80 +1075,93 @@
     return body.length > 8000 ? body.slice(0, 8000) : body;
   }
 
-  function buildSolveMessages(problemText, title) {
-    const sys = [
-      '你是正在参加编程竞赛的选手，现在要做 PTA 平台上的一道 Python 3 编程题。',
-      '你的任务是给出可以直接提交、并且能通过全部测试点的完整代码。',
-      '',
-      '硬性要求：',
-      '1. 只输出 Python 代码本身。不要解释，不要 ``` 代码块标记，不要「以下是代码」之类的开场白。',
-      '2. 严格按题目给的输入格式读数据：一行一个值、一行多个值、还是多行，都要按题意来。',
-      '3. 输出必须和题目要求的格式逐字符一致 —— 空格数量、换行位置、大小写、标点都不能错。',
-      '4. 绝对不要输出任何提示语，比如「请输入」「结果是」。题目要求「不输出其他提示文字」时这条最要紧。',
-      '5. 只用标准库，不要 import 第三方包。',
-      '6. 注意边界：空输入、单个元素、极值、0、负数、重复元素。',
-      '7. 题目里如果写了「使用循环」「不能用公式」这类约束，必须遵守，判题器可能会检查源码。',
-      '8. 变量名用正常英文，不要用拼音。',
-      '',
-      '代码要短，越短越好 —— 这段代码之后要一个字一个字敲进编辑器，多打一行都是成本：',
-      '· 能一行写完就别拆两行（比如 a, b = map(int, input().split())）。',
-      '· 不要写注释，不要写类型标注，不要写 main 函数和 if __name__ == "__main__" 那套壳。',
-      '· 不要写异常处理、不要打印中间过程、不要留调试代码。',
-      '· 不要重复计算，不要为了「可读性」加中间变量。',
-      '· 能用内置函数（sum/max/min/sorted/divmod/enumerate/zip）就别手写循环。',
-      '· 通常 5 到 15 行就能解决，超过 25 行说明你写复杂了，重新想一遍再输出。'
-    ].join('\n');
+  /* ---------- 语言识别 ---------- */
+  // 语言清单、prompt 组装、清洗与判定都在 lang.js 里（纯逻辑，能单测）。
+  // 这里只做页面上的事：从下拉框/工具栏/代码里认语言，并把「手动指定」接进来。
+  const LANG = window.PTA_LANG;
 
-    const user = [
-      '题目名称：' + (title || '（未识别）'),
-      '',
-      '题目内容：',
-      problemText,
-      '',
-      '请给出完整、可直接提交的 Python 代码。记住：越短越好，不写注释、不写 main 壳子。'
-    ].join('\n');
+  function matchLang(text) {
+    return LANG.matchLang(text);
+  }
 
-    return [
-      { role: 'system', content: sys },
-      { role: 'user', content: user }
+  function isShown(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  /* 工具栏那种「一大段文字里混着语言名」的情况：先把候选词抠出来 */
+  const LANG_WORD_RE = /(python\s*[23]|python3|python2|javascript|typescript|objective[\s-]?c|c\+\+|c#|java|kotlin|scala|groovy|golang|rust|swift|ruby|perl|php|lua|bash|haskell|ocaml|f#|pascal|fortran|matlab|octave|dart|zig|nim|crystal|clojure|scheme|lisp|erlang|elixir|prolog|cobol|nasm|assembly|sql|\bgo\b|\bc\b|\br\b)/i;
+
+  /* 认出当前编辑器用的是哪门语言。
+     顺序：手动指定 → 页面下拉框 → 原生 select → 工具栏文字 → 编辑器里的代码。
+     全都认不出来就返回「自动」，由模型挑这道题最稳的语言 —— 不再默认 Python。 */
+  function detectLang() {
+    // 0) 面板下拉里手动选了语言，就以它为准
+    const picked = aiCfg.lang;
+    if (picked && picked !== 'auto') {
+      const L = LANG.get(picked);
+      if (L) return { lang: L, source: '面板手动指定' };
+    }
+
+    // 1) Ant Design 的 Select 当前选中项
+    const sels = [
+      '.ant-select-selection-item',
+      '[class*="select"] [class*="selection-item"]',
+      '[class*="Select"] [class*="selection"]',
+      '[class*="lang"] [title]',
+      '[class*="lang"]'
     ];
+    for (const sel of sels) {
+      const list = Array.from(document.querySelectorAll(sel)).filter(isShown);
+      for (const el of list) {
+        const txt = (el.getAttribute && el.getAttribute('title')) || el.textContent || '';
+        const L = matchLang(txt);
+        if (L) return { lang: L, source: '下拉框：' + txt.trim().slice(0, 30) };
+      }
+    }
+
+    // 2) 原生 select
+    for (const s of Array.from(document.querySelectorAll('select')).filter(isShown)) {
+      if (s.closest && s.closest('#' + HOST_ID)) continue;   // 别把自己的语言下拉当成判题语言
+      const txt = (s.options && s.selectedIndex >= 0 && s.options[s.selectedIndex].text) || s.value || '';
+      const L = matchLang(txt);
+      if (L) return { lang: L, source: 'select：' + String(txt).trim().slice(0, 30) };
+    }
+
+    // 3) 页面顶部那一行（工具栏）里找
+    const heads = Array.from(document.querySelectorAll('header, [class*="toolbar"], [class*="header"]')).filter(isShown);
+    for (const h of heads) {
+      const txt = String(h.innerText || '').slice(0, 200);
+      const word = txt.match(LANG_WORD_RE);
+      if (!word) continue;
+      const L = matchLang(word[0]);
+      if (L) return { lang: L, source: '工具栏' };
+    }
+
+    // 4) 编辑器里已经有代码：按代码特征认
+    const byCode = LANG.detectFromCode(editorText(findEditor()));
+    if (byCode) return { lang: byCode, source: '代码特征像 ' + byCode.name };
+
+    return { lang: LANG.AUTO, source: '没认出来，可在「判题语言」里手动选' };
+  }
+
+  function buildSolveMessages(problemText, title, lang) {
+    return LANG.buildMessages(problemText, title, lang);
   }
 
   /* 模型经常忍不住加 markdown 围栏或开场白，这里统一扒掉 */
-  function cleanCode(s) {
-    let t = String(s || '').replace(/\r\n/g, '\n').trim();
-
-    const fence = t.match(/```(?:python|py|python3)?\s*\n([\s\S]*?)```/i);
-    if (fence) t = fence[1];
-
-    t = t.replace(/^\s*```[a-zA-Z0-9]*\s*$/gm, '');
-    t = t.replace(/```\s*$/g, '');
-
-    // 去掉明显的开场白行（只在代码之前，且不像代码的行）
-    const lines = t.split('\n');
-    while (lines.length) {
-      const head = lines[0].trim();
-      const looksCode = /^(#|import |from |def |class |if |for |while |print\(|n\s*=|s\s*=|a\s*,|try:|with )/.test(head) || head === '';
-      const looksTalk = /^(以下|下面|这是|代码|说明|解释|注意|希望|如果).{0,40}$/.test(head);
-      if (looksTalk && !looksCode) { lines.shift(); continue; }
-      break;
-    }
-
-    t = lines.join('\n').replace(/\n{4,}/g, '\n\n\n').trim();
-    return t ? t + '\n' : '';
+  function cleanCode(s, langKey) {
+    return LANG.cleanCode(s, langKey);
   }
 
-  function looksLikeCode(code) {
-    if (!code || code.length < 20) return false;
-    const hits = [
-      /input\s*\(/, /sys\.stdin/, /print\s*\(/,
-      /def\s+\w+\s*\(/, /for\s+.+\s+in\s+/, /while\s+.+:/
-    ];
-    return hits.filter((re) => re.test(code)).length >= 2;
+  function looksLikeCode(code, langKey) {
+    return LANG.looksLikeCode(code, langKey);
   }
 
   async function solveProblem(autoType) {
     if (S.running) { log('正在输入中，先等它跑完'); return; }
+    if (S.aiBusy) { log('上一次请求还没结束，点「停止」可以中断它'); return; }
 
     if (!aiCfg.apiKey) {
       log('✗ 还没填 API Key');
@@ -942,42 +1178,60 @@
     }
 
     const title = grabTitle();
+    const langInfo = detectLang();
+    const langKey = langInfo.lang.key;
     log(`— AI 解题 · ${title || '未命名'} · 题面 ${problem.length} 字 —`);
+    log(`  语言 ${langKey === 'auto' ? '自动（没识别到，让模型按 C++/Python 3 里最稳的写）' : langInfo.lang.name}`);
+    log(`  依据 ${langInfo.source}`);
     log(`  模型 ${aiCfg.model} · ${aiCfg.apiBase}`);
 
     if (ui) ui.btnAI.disabled = true;
+    S.aiBusy = true;
+    S.aiReqId = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const t0 = Date.now();
+
+    /* 请求超时要比后台自己的预算长一点，别让前端先放弃、
+       后台还在跑 —— 那样重试会打出两份请求。 */
+    const budget = Math.min(180000, Math.max(15000, Number(aiCfg.timeoutMs) || 90000));
 
     try {
       const res = await send({
         type: 'PTA_AI',
+        reqId: S.aiReqId,
         cfg: aiCfg,
-        messages: buildSolveMessages(problem, title)
-      });
+        messages: buildSolveMessages(problem, title, langInfo.lang)
+      }, budget + 20000);
 
       if (!res || !res.ok) {
         const err = String((res && res.error) || '未知错误');
+        if (/已中断/.test(err)) { log('⏹ 已中断本次请求'); return; }
         log('✗ 调用失败：' + err);
         if (/401|403|Unauthorized|invalid.*api.*key/i.test(err)) {
           log('  → Key 不对、没余额、或者端点填错了，检查「AI 设置」');
         } else if (/404/.test(err)) {
           log('  → 404 一般是接口地址不对，DeepSeek 填 https://api.deepseek.com/v1');
+        } else if (/超时/.test(err)) {
+          log('  → 网络慢或模型在长考；换 deepseek-chat，或在「AI 设置」里把超时调大');
+        } else if (/https/.test(err)) {
+          log('  → 接口地址必须 https，只有本地模型能用 http://127.0.0.1');
+        } else if (/授权/.test(err)) {
+          log('  → 到 chrome://extensions → 本扩展「详情」→ 网站访问权限 里放行');
         }
         return;
       }
 
-      const code = cleanCode(res.data);
+      const code = cleanCode(res.data, langKey);
       if (!code) { log('✗ 模型返回了空内容，再点一次试试'); return; }
 
       ui.code.value = code;
       const secs = ((Date.now() - t0) / 1000).toFixed(1);
       log(`✓ 生成完成（${secs}s，${code.split('\n').length} 行，${code.length} 字）`);
 
-      if (!looksLikeCode(code)) {
-        log('⚠ 生成的内容不太像完整代码，先自己看一眼再输入');
+      if (!looksLikeCode(code, langKey)) {
+        log(`⚠ 生成的内容不太像完整的${langKey === 'auto' ? '' : ' ' + langInfo.lang.name + ' '}代码，先自己看一眼再输入`);
       }
 
-      diffPreview(code);
+      diffPreview(code, langKey);
 
       if (autoType) {
         log('  → 接着自动输入');
@@ -988,52 +1242,95 @@
     } catch (e) {
       log('✗ 出错：' + String(e && e.message || e));
     } finally {
+      S.aiBusy = false;
+      S.aiReqId = '';
       if (ui) ui.btnAI.disabled = false;
     }
   }
 
-  /* 生成后立刻在日志里过一遍关键行，省得用户滚上滚下去看 */
-  function diffPreview(code) {
+  /* 「停止」按钮的中断入口：AI 请求在后台跑着的时候也能掐掉 */
+  async function abortAI() {
+    if (!S.aiBusy || !S.aiReqId) return false;
+    const res = await send({ type: 'PTA_AI_ABORT', reqId: S.aiReqId }, 3000);
+    log(res && res.aborted ? '⏹ 已通知后台中断请求' : '（后台没有正在跑的请求）');
+    return !!(res && res.aborted);
+  }
+
+  /* 生成后立刻在日志里过一遍关键行，省得用户滚上滚下去看。
+     读入/输出按语言判断 —— 不能拿 Python 的 input/print 去套所有题。 */
+  function diffPreview(code, langKey) {
     const lines = code.replace(/\n+$/, '').split('\n');
     log(`  首行：${lines[0] || '（空）'}`);
     if (lines.length > 1) log(`  末行：${lines[lines.length - 1]}`);
-    const hasInput = /\binput\s*\(|sys\.stdin/.test(code);
-    const hasPrint = /\bprint\s*\(/.test(code);
-    if (!hasInput) log('  ⚠ 没有看到 input()/sys.stdin —— 这题可能确实不用读输入，也可能漏了');
-    if (!hasPrint) log('  ⚠ 没有看到 print() —— 确认一下这题是不是真的不用输出');
+    const { hasIn, hasOut } = LANG.inOut(code, langKey);
+    if (!hasIn) log('  ⚠ 没看到读入语句 —— 这题可能确实不读输入，也可能漏了');
+    if (!hasOut) log('  ⚠ 没看到输出语句 —— 确认一下这题是不是真的不用输出');
   }
 
-  /* 用一条最短的请求验证 Key / 端点 / 模型三件套 */
+  /* 用一条最短的请求验证 Key / 端点 / 模型三件套。
+     输入框留空表示沿用已保存的 Key —— Key 平时不回填进 DOM。 */
   async function testAI() {
+    const typed = ui.aiKey.value.trim();
     const cfgNow = {
       apiBase: (ui.aiBase.value.trim() || AI_DEFAULT.apiBase),
-      apiKey: ui.aiKey.value.trim(),
+      apiKey: typed || aiCfg.apiKey,
       model: (ui.aiModel.value.trim() || AI_DEFAULT.model),
-      temperature: 0
+      temperature: 0,
+      timeoutMs: 30000
     };
     if (!cfgNow.apiKey) { log('✗ 先填 API Key 再点测试'); return; }
 
     log(`— 测试接口 · ${cfgNow.model} —`);
-    if (ui) ui.btnAITest_ = true;
     const t0 = Date.now();
 
     const res = await send({
       type: 'PTA_AI',
+      reqId: 't' + Date.now().toString(36),
       cfg: cfgNow,
       messages: [
         { role: 'system', content: '只回一个词。' },
         { role: 'user', content: '说“通了”。' }
       ]
-    });
+    }, 40000);
 
     if (res && res.ok) {
       log(`✓ 接口通了（${((Date.now() - t0) / 1000).toFixed(1)}s）`);
       log(`  模型回了：${String(res.data).slice(0, 40).replace(/\n/g, ' ')}`);
-      saveAICfg(cfgNow);
-      log('  配置已自动保存');
+      const patch = {
+        apiBase: cfgNow.apiBase,
+        model: cfgNow.model,
+        temperature: 0,
+        remember: ui.aiRemember ? !!ui.aiRemember.checked : aiCfg.remember
+      };
+      if (typed) patch.apiKey = typed;
+      const cfg = saveAICfg(patch);
+      resetKeyInput(cfg);
+      log('  配置已自动保存' + (cfg.apiKey ? '（Key ' + maskKey(cfg.apiKey) + '）' : ''));
     } else {
       log('✗ 失败：' + String((res && res.error) || '未知错误'));
       log('  → 逐项检查：Key 有没有复制全、余额够不够、模型名对不对、地址末尾有没有多加 /');
+    }
+  }
+
+  /* Key 不回填到输入框：页面上任何脚本都读不到明文 */
+  function resetKeyInput(cfg) {
+    if (!ui) return;
+    ui.aiKey.value = '';
+    ui.aiKey.placeholder = (cfg || aiCfg).apiKey
+      ? ('已保存 ' + maskKey((cfg || aiCfg).apiKey) + '，留空表示不修改')
+      : 'sk-...（只存在本机浏览器里）';
+  }
+
+  function fillAIForm() {
+    if (!ui) return;
+    ui.aiBase.value = aiCfg.apiBase || AI_DEFAULT.apiBase;
+    ui.aiModel.value = aiCfg.model || AI_DEFAULT.model;
+    ui.aiTemp.value = (aiCfg.temperature === undefined ? AI_DEFAULT.temperature : aiCfg.temperature);
+    if (ui.aiTimeout) ui.aiTimeout.value = Math.round((Number(aiCfg.timeoutMs) || AI_DEFAULT.timeoutMs) / 1000);
+    resetKeyInput();
+    if (ui.aiRemember) ui.aiRemember.checked = aiCfg.remember !== false;
+    if (ui.langPick) {
+      ui.langPick.value = (aiCfg.lang === 'auto' || LANG.get(aiCfg.lang)) ? aiCfg.lang : 'auto';
     }
   }
 
@@ -1043,6 +1340,9 @@
     ui.aiKey.value = aiCfg.apiKey || '';
     ui.aiModel.value = aiCfg.model || AI_DEFAULT.model;
     ui.aiTemp.value = (aiCfg.temperature === undefined ? AI_DEFAULT.temperature : aiCfg.temperature);
+    if (ui.langPick) {
+      ui.langPick.value = (aiCfg.lang === 'auto' || LANG.get(aiCfg.lang)) ? aiCfg.lang : 'auto';
+    }
   }
 
   /* ---------- 面板 ---------- */
@@ -1122,12 +1422,20 @@
       .cfg-row > span {
         width: 58px; flex: none; font-size: 11px; color: #7c8494;
       }
-      .cfg-row > input {
+      .cfg-row > input, .cfg-row > select {
         flex: 1; min-width: 0; background: #0f1116; color: #d7dbe3;
         border: 1px solid #2b2f38; border-radius: 6px; padding: 5px 7px;
         font: 11.5px/1.4 Consolas, monospace; outline: none;
       }
-      .cfg-row > input:focus { border-color: #3d6ff5; }
+      .cfg-row > input:focus, .cfg-row > select:focus { border-color: #3d6ff5; }
+      .cfg-row > select { cursor: pointer; }
+      .lang-row { margin: 0 0 8px; }
+      .lang-row > span { width: 62px; }
+      .chk {
+        display: flex; align-items: center; gap: 6px; margin-top: 7px;
+        font-size: 10.8px; color: #8b93a3; cursor: pointer; user-select: none;
+      }
+      .chk > input { accent-color: #3d6ff5; }
       .cfg-tip { margin-top: 7px; font-size: 10.5px; color: #666e7d; line-height: 1.5; }
     `;
   }
@@ -1146,6 +1454,10 @@
         </div>
         <div class="body">
           <textarea id="code" placeholder="把要提交的代码贴到这里（贴到这里不会被 PTA 看到），或者点下面的「AI 解题」自动生成"></textarea>
+          <div class="cfg-row lang-row">
+            <span>判题语言</span>
+            <select id="langPick" title="自动识别：读取 PTA 的语言下拉；识别不到就按编辑器里的代码判断。也可以在这里手动锁死一门语言。"></select>
+          </div>
           <div class="row">
             <button class="btn ai" id="btnAI">AI 解题</button>
             <button class="btn ghost" id="btnAIType">解题并输入</button>
@@ -1173,18 +1485,23 @@
             <summary>AI 设置</summary>
             <div class="cfg-body">
               <div class="cfg-row"><span>接口地址</span><input id="aiBase" spellcheck="false"></div>
-              <div class="cfg-row"><span>API Key</span><input id="aiKey" type="password" spellcheck="false"></div>
+              <div class="cfg-row"><span>API Key</span><input id="aiKey" type="password" spellcheck="false" autocomplete="off"></div>
               <div class="cfg-row"><span>模型</span><input id="aiModel" spellcheck="false"></div>
               <div class="cfg-row"><span>温度</span><input id="aiTemp" type="number" step="0.1" min="0" max="2"></div>
+              <div class="cfg-row"><span>超时</span><input id="aiTimeout" type="number" step="5" min="15" max="180" title="秒"></div>
+              <label class="chk"><input type="checkbox" id="aiRemember" checked> 记住 Key（不勾 = 只保留到关闭浏览器）</label>
               <div class="row">
                 <button class="btn" id="btnAISave">保存</button>
                 <button class="btn ghost" id="btnAITest">测试</button>
               </div>
-              <div class="cfg-tip">DeepSeek：地址 https://api.deepseek.com/v1，模型 deepseek-chat 或 deepseek-reasoner。Key 只存在本机浏览器里。</div>
+              <div class="row">
+                <button class="btn warn" id="btnAIClearKey">清除 Key</button>
+              </div>
+              <div class="cfg-tip">DeepSeek：地址 https://api.deepseek.com/v1，模型 deepseek-chat 或 deepseek-reasoner。Key 只存在本机浏览器里，读取时不回填进页面，日志里一律显示成掩码。<br>换别的接口（OpenAI / 本地 Ollama 等）要先到 chrome://extensions → 本扩展「详情」→ 网站访问权限 里放行；非 https 的地址会被直接拒绝（127.0.0.1 / localhost 除外）。</div>
             </div>
           </details>
           <div class="log" id="log"></div>
-          <div class="hint">逐字符模拟真实按键，不触发粘贴检测。保持这个标签页在前台。</div>
+          <div class="hint">模拟真实按键，不触发粘贴检测。保持这个标签页在前台。支持 Chrome / Edge 等 Chromium 浏览器；其他浏览器自动降级为页面内输入。</div>
         </div>
       </div>
     `;
@@ -1204,6 +1521,7 @@
     ui = {
       host, root,
       code: $('code'),
+      langPick: $('langPick'),
       btnRun: $('btnRun'), btnStop: $('btnStop'),
       btnInspect: $('btnInspect'), btnClear: $('btnClear'), btnPace: $('btnPace'),
       btnDiff: $('btnDiff'), btnFixIndent: $('btnFixIndent'),
@@ -1211,24 +1529,58 @@
       btnAI: $('btnAI'), btnAIType: $('btnAIType'),
       cfgBox: $('aiCfgBox'),
       aiBase: $('aiBase'), aiKey: $('aiKey'), aiModel: $('aiModel'), aiTemp: $('aiTemp'),
+      aiTimeout: $('aiTimeout'), aiRemember: $('aiRemember'),
       sTyped: $('sTyped'), sTotal: $('sTotal'), sSpeed: $('sSpeed'),
       bar: $('bar'), logBox: $('log')
     };
 
+    /* 判题语言下拉：自动 + 全部支持的语言。
+       手动选了一门就锁死它，不再去猜页面上的下拉。 */
+    for (const o of LANG.pickerOptions()) {
+      const op = document.createElement('option');
+      op.value = o.value;
+      op.textContent = o.label;
+      ui.langPick.appendChild(op);
+    }
+    const curLang = (aiCfg.lang === 'auto' || LANG.get(aiCfg.lang)) ? aiCfg.lang : 'auto';
+    ui.langPick.value = curLang;
+    ui.langPick.tabIndex = -1;
+    ui.langPick.addEventListener('change', () => {
+      const v = ui.langPick.value;
+      saveAICfg({ lang: v });
+      const L = LANG.get(v);
+      log(`判题语言：${v === 'auto' ? '自动识别' : (L ? L.name : v)}（已记住）`);
+      if (v !== 'auto') log('  之后每次解题都按这门语言生成，不再读页面下拉');
+    });
+
     $('btnRun').addEventListener('click', startRun);
-    $('btnStop').addEventListener('click', () => { S.stopFlag = true; });
+    $('btnStop').addEventListener('click', () => {
+      S.stopFlag = true;
+      /* AI 请求在后台跑着的时候，「停止」顺手把它掐掉，别让它在后台继续烧 token */
+      if (S.aiBusy) abortAI();
+    });
     $('btnAI').addEventListener('click', () => solveProblem(false));
     $('btnAIType').addEventListener('click', () => solveProblem(true));
     $('btnAISave').addEventListener('click', () => {
-      const cfg = saveAICfg({
+      const typed = ui.aiKey.value.trim();
+      const patch = {
         apiBase: ui.aiBase.value.trim() || AI_DEFAULT.apiBase,
-        apiKey: ui.aiKey.value.trim(),
         model: ui.aiModel.value.trim() || AI_DEFAULT.model,
-        temperature: Number(ui.aiTemp.value)
-      });
+        temperature: Number(ui.aiTemp.value),
+        timeoutMs: Math.min(180000, Math.max(15000, (Number(ui.aiTimeout.value) || 90) * 1000)),
+        remember: ui.aiRemember ? !!ui.aiRemember.checked : true
+      };
+      if (typed) patch.apiKey = typed;
+      const cfg = saveAICfg(patch);
+      resetKeyInput(cfg);
       log(`✓ AI 设置已保存 · ${cfg.model} · ${cfg.apiBase}`);
+      log(`  Key ${cfg.apiKey ? maskKey(cfg.apiKey) : '（空）'} · ${cfg.remember ? '记在本机' : '只在本次浏览器会话内有效'}`);
       if (!cfg.apiKey) log('  提醒：Key 还是空的，解题会失败');
-      else log('  提示：Key 前 6 位 ' + cfg.apiKey.slice(0, 6) + '…，长度 ' + cfg.apiKey.length);
+    });
+    $('btnAIClearKey').addEventListener('click', () => {
+      const cfg = saveAICfg({ apiKey: '' });
+      resetKeyInput(cfg);
+      log('✓ 已清除 API Key（local / session 里的都删了）');
     });
     $('btnAITest').addEventListener('click', testAI);
     $('btnInspect').addEventListener('click', inspect);
@@ -1253,13 +1605,17 @@
       ui.btnFold.textContent = w.classList.contains('collapsed') ? '+' : '—';
     });
 
-    log(`PTA 键盘模拟 v${VERSION} 已就绪`);
+    log(`PTA 键盘模拟 v${VERSION} 已就绪${S.browserName ? ' · ' + S.browserName : ''}`);
+    log(S.compat
+      ? '  ⚠ 兼容模式：这个浏览器没有 chrome.debugger，输入走页面内事件（isTrusted=false，判题页可能识别为脚本输入）'
+      : '  输入通道：CDP 真实按键（isTrusted=true，无 paste）');
     if (!aiCfg.apiKey) {
       log('AI 解题需要 API Key —— 展开「AI 设置」填一个，填一次就记住了');
     } else {
-      log(`AI 已配置：${aiCfg.model} · Key ****${String(aiCfg.apiKey).slice(-4)}`);
+      log(`AI 已配置：${aiCfg.model} · Key ${maskKey(aiCfg.apiKey)}`);
     }
     log('用法：点「AI 解题」自动生成代码 → 点「开始输入」敲进编辑器');
+    log('速度：连点「节奏」到「极速 / 闪电」走批量通道，长代码快 3 到 5 倍');
   }
 
   function log(msg) {
@@ -1280,18 +1636,26 @@
     ui.bar.style.width = pct + '%';
   }
 
+  /* 四档速度。batch > 0 的档位走「一条消息一小段」的批量通道，
+     长代码快得多；代价是空格被编辑器插成两个时只能靠行末整行重写修正。 */
   const SPEEDS = [
-    { k: 1, name: '标准' },
-    { k: 0.45, name: '快速' },
-    { k: 2.1, name: '慢速' }
+    { k: 1, name: '标准', batch: 0 },
+    { k: 0.45, name: '快速', batch: 0 },
+    { k: 0.2, name: '极速', batch: 18 },
+    { k: 0.08, name: '闪电', batch: 32 }
   ];
   let speedIdx = 0;
 
   function cycleSpeed() {
     speedIdx = (speedIdx + 1) % SPEEDS.length;
-    S.speed = SPEEDS[speedIdx].k;
-    ui.sSpeed.textContent = SPEEDS[speedIdx].name;
-    log(`打字速度：${SPEEDS[speedIdx].name}（基准间隔 ×${S.speed}）`);
+    const sp = SPEEDS[speedIdx];
+    S.speed = sp.k;
+    ui.sSpeed.textContent = sp.name;
+    if (sp.batch && S.compat) {
+      log(`打字速度：${sp.name}（兼容模式没有 CDP，批量通道用不上，按逐字符打）`);
+    } else {
+      log(`打字速度：${sp.name}（间隔 ×${S.speed}${sp.batch ? ` · 批量 ${sp.batch} 字/条` : ''}）`);
+    }
   }
 
   async function startRun() {
@@ -1344,10 +1708,19 @@
 
   async function boot() {
     if (document.getElementById(HOST_ID)) return;
-    const res = await send({ type: 'PTA_PING' });
+
+    /* 先问后台：这个浏览器支不支持 CDP。
+       Firefox / Safari 没有 chrome.debugger，问完就走兼容输入通道。 */
+    const res = await send({ type: 'PTA_PING' }, 4000);
     if (!res || !res.ok) {
       console.warn('[pta-typer] 后台没起来，扩展可能没加载好');
+      S.compat = true;
+    } else {
+      const f = res.features || {};
+      S.compat = f.cdp === false;
+      S.browserName = f.browser || '';
     }
+
     await loadAICfg();
     buildPanel();
     fillAIForm();
@@ -1370,12 +1743,28 @@
     cursorLine: () => cursorLine(findEditor()),
     indentOf,
     solve: (autoType) => solveProblem(autoType === true),
+    abortAI,
     testAI,
-    aiCfg: () => ({ ...aiCfg }),
+    /* 敏感信息不出扩展：这里永远只有掩码，页面脚本拿到也没用 */
+    aiCfg: () => ({
+      apiBase: aiCfg.apiBase,
+      model: aiCfg.model,
+      temperature: aiCfg.temperature,
+      timeoutMs: aiCfg.timeoutMs,
+      lang: aiCfg.lang,
+      remember: aiCfg.remember !== false,
+      hasKey: !!aiCfg.apiKey,
+      keyHint: maskKey(aiCfg.apiKey)
+    }),
+    features: () => ({ compat: S.compat, browser: S.browserName, version: VERSION }),
     grabProblem: grabProblemText,
     grabTitle,
     cleanCode,
     looksLikeCode,
+    detectLang: () => detectLang(),
+    matchLang,
+    LANG,
+    langList: () => LANG.pickerOptions(),
     buildSolveMessages
   };
 })();
