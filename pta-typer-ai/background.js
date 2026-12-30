@@ -352,6 +352,19 @@ const AI_MAX_BODY = 2 * 1024 * 1024;   // 2MB，正常 chat 响应远小于这�
 /* 正在跑的请求：reqId → AbortController。前端可以随时中断。 */
 const inflight = new Map();
 
+/* 各家协议：openai = OpenAI 兼容；anthropic / gemini = 各家原生协议。
+   面板会带上 provider；自定义接口按地址猜。 */
+function protocolOf(cfg) {
+  const pid = String((cfg && cfg.provider) || '');
+  if (pid === 'anthropic') return 'anthropic';
+  if (pid === 'gemini') return 'gemini';
+  if (pid && pid !== 'custom') return 'openai';
+  const u = String((cfg && cfg.apiBase) || '');
+  if (/api\.anthropic\.com/i.test(u)) return 'anthropic';
+  if (/generativelanguage\.googleapis\.com/i.test(u)) return 'gemini';
+  return 'openai';
+}
+
 function normalizeBase(base) {
   let b = String(base || AI_DEFAULT_BASE).trim();
   if (!b) b = AI_DEFAULT_BASE;
@@ -387,8 +400,111 @@ async function readLimited(res, max) {
   return text;
 }
 
+/* 有些地址看起来像「AI 接口」，但协议根本不同。早点说清楚，别让用户对着 404 猜。 */
+function endpointHint(url) {
+  const u = String(url || '');
+  if (/\/messages$/i.test(u)) {
+    return '这是 Anthropic 原生端点：把「AI 设置」里的服务商选成 Claude 就会按原生协议发送；自定义服务商则需要一个 OpenAI 兼容中转地址';
+  }
+  if (/:(generateContent|streamGenerateContent)$/i.test(u)) {
+    return '这是 Gemini 原生端点：把「AI 设置」里的服务商选成 Gemini（Google）即可；自定义服务商则需要一个 OpenAI 兼容中转地址';
+  }
+  if (/openai\.azure\.com/i.test(u)) {
+    return 'Azure OpenAI 要 api-version 查询参数和 api-key 头，本扩展不直接支持：请走兼容网关，或换 OpenAI 官方地址';
+  }
+  return '';
+}
+
+/* 各家「OpenAI 兼容」其实都有差异，常见几种响应形状这里都认：
+   choices[0].message.content（标准）/ content 为数组（分段）/ choices[0].text（旧格式）/
+   顶层 content（有些中转把 Anthropic 响应原样透传）。 */
+function extractContent(data) {
+  if (!data) return '';
+  const choice = data.choices && data.choices[0];
+  if (choice) {
+    const m = choice.message && choice.message.content;
+    if (typeof m === 'string' && m.trim()) return m;
+    if (Array.isArray(m)) {
+      const t = m.map((x) => (typeof x === 'string' ? x : (x && x.text) || '')).join('');
+      if (t.trim()) return t;
+    }
+    if (typeof choice.text === 'string' && choice.text.trim()) return choice.text;
+  }
+  if (typeof data.content === 'string' && data.content.trim()) return data.content;
+  if (Array.isArray(data.content)) {
+    const t = data.content.map((x) => (x && x.text) || '').join('');
+    if (t.trim()) return t;
+  }
+  return '';
+}
+
+/* 400/415/422 里出现这些词，基本就是「你多带了个参数」。
+   401/403/404/429 不在此列 —— 那些重试也没用。 */
+function isParamError(status, raw) {
+  if (![400, 415, 422].includes(Number(status))) return false;
+  return /temperature|unsupported|unknown (field|parameter|argument)|invalid (field|parameter|argument)|not supported|extra (field|input)/i.test(String(raw || ''));
+}
+
+/* 响应形状按协议各取各的：OpenAI choices、Anthropic content[]、Gemini candidates[].content.parts[] */
+function extractText(data, proto) {
+  if (proto === 'anthropic') {
+    const parts = (data && data.content) || [];
+    const t = parts.map((x) => (x && x.type === 'text' && x.text) || '').join('');
+    if (String(t).trim()) return t;
+  }
+  if (proto === 'gemini') {
+    const cand = data && data.candidates && data.candidates[0];
+    const parts = (cand && cand.content && cand.content.parts) || [];
+    const t = parts.map((x) => (x && x.text) || '').join('');
+    if (String(t).trim()) return t;
+  }
+  return extractContent(data);
+}
+
 async function callAI(cfg, messages, reqId) {
-  const url = normalizeBase(cfg.apiBase);
+  const proto = protocolOf(cfg);
+  const msgs = Array.isArray(messages) ? messages : [];
+  const sysText = msgs.filter((m) => m && m.role === 'system' && m.content).map((m) => String(m.content)).join('\n\n');
+  const talk = msgs.filter((m) => m && m.role !== 'system')
+    .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', text: String(m.content || '') }));
+  if (!talk.length) return { ok: false, error: '没有要发送的消息' };
+
+  let url = '';
+  let payload = null;
+  let extraHeaders = null;
+
+  if (proto === 'anthropic') {
+    const base = String(cfg.apiBase || 'https://api.anthropic.com').replace(/\/+$/, '').replace(/\/v1\/messages$/i, '');
+    url = base + '/v1/messages';
+    payload = {
+      model: cfg.model || 'claude-sonnet-4-20250514',
+      max_tokens: 8192,
+      messages: talk.map((t) => ({ role: t.role, content: t.text }))
+    };
+    if (sysText) payload.system = sysText;
+    extraHeaders = { 'x-api-key': String(cfg.apiKey || ''), 'anthropic-version': '2023-06-01' };
+  } else if (proto === 'gemini') {
+    let base = String(cfg.apiBase || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+    if (!/\/(v1beta|v1)$/i.test(base)) base += '/v1beta';
+    const model = String(cfg.model || 'gemini-2.5-flash').replace(/^models\//, '');
+    url = base + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(String(cfg.apiKey || ''));
+    payload = {
+      contents: talk.map((t) => ({ role: t.role === 'assistant' ? 'model' : 'user', parts: [{ text: t.text }] })),
+      generationConfig: {
+        temperature: (cfg.temperature === null || cfg.temperature === undefined || cfg.temperature === '')
+          ? 0.2 : Number(cfg.temperature)
+      }
+    };
+    if (sysText) payload.system_instruction = { parts: [{ text: sysText }] };
+  } else {
+    url = normalizeBase(cfg.apiBase);
+    const hint = endpointHint(url);
+    if (hint) return { ok: false, error: hint };
+    payload = { model: cfg.model || 'deepseek-chat', messages: msgs, stream: false };
+    const t = (cfg.temperature === null || cfg.temperature === undefined || cfg.temperature === '')
+      ? NaN : Number(cfg.temperature);
+    if (Number.isFinite(t)) payload.temperature = t;
+  }
 
   if (!isSecureEndpoint(url)) {
     return {
@@ -397,20 +513,12 @@ async function callAI(cfg, messages, reqId) {
     };
   }
 
-  const body = {
-    model: cfg.model || 'deepseek-chat',
-    messages: messages || [],
-    stream: false
-  };
-  const t = Number(cfg.temperature);
-  if (Number.isFinite(t)) body.temperature = t;
-
   if (!(await hasHost(url))) {
     let host = url;
     try { host = new URL(url).host; } catch (_) {}
     return {
       ok: false,
-      error: `接口域名 ${host} 还没授权：chrome://extensions → 本扩展「详情」→ 网站访问权限 里打开，或把接口换回 https://api.deepseek.com/v1`
+      error: '接口域名 ' + host + ' 还没授权：chrome://extensions → 本扩展「详情」→ 网站访问权限 里打开，或把接口换回 https://api.deepseek.com/v1'
     };
   }
 
@@ -420,14 +528,15 @@ async function callAI(cfg, messages, reqId) {
   const budget = clampTimeout(cfg.timeoutMs, AI_TIMEOUT);
   const timer = setTimeout(() => ctl.abort(), budget);
 
+  const headers = { 'Content-Type': 'application/json' };
+  if (proto === 'openai') headers['Authorization'] = 'Bearer ' + String(cfg.apiKey || '');
+  if (extraHeaders) Object.assign(headers, extraHeaders);
+
   try {
-    const res = await fetch(url, {
+    const doFetch = (p) => fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + String(cfg.apiKey || '')
-      },
-      body: JSON.stringify(body),
+      headers: headers,
+      body: JSON.stringify(p),
       signal: ctl.signal,
       /* 会话安全：不带 cookie、不跟随跳转、不缓存、不发 Referer */
       mode: 'cors',
@@ -437,10 +546,22 @@ async function callAI(cfg, messages, reqId) {
       referrerPolicy: 'no-referrer'
     });
 
-    const raw = await readLimited(res, AI_MAX_BODY);
+    let res = await doFetch(payload);
+    let raw = await readLimited(res, AI_MAX_BODY);
+
+    /* 有的模型不认 temperature（推理模型只接受默认值）：
+       去掉参数重试一次，别让用户以为地址填错了。 */
+    if (!res.ok && proto === 'openai' && payload.temperature !== undefined && isParamError(res.status, raw)) {
+      const retry = Object.assign({}, payload);
+      delete retry.temperature;
+      res = await doFetch(retry);
+      raw = await readLimited(res, AI_MAX_BODY);
+    }
+
     if (!res.ok) {
       return {
         ok: false,
+        status: res.status,
         error: 'HTTP ' + res.status + '：' + redact(String(raw).slice(0, 300))
       };
     }
@@ -449,13 +570,12 @@ async function callAI(cfg, messages, reqId) {
     try { data = JSON.parse(raw); }
     catch (_) { return { ok: false, error: '返回不是 JSON：' + redact(String(raw).slice(0, 200)) }; }
 
-    const choice = data && data.choices && data.choices[0];
-    const content = choice && choice.message && choice.message.content;
+    const content = extractText(data, proto);
     if (!content) {
-      const reason = (data && data.error && data.error.message) || '模型返回空内容';
+      const reason = (data && data.error && data.error.message) || '模型返回空内容（响应里没有 choices / content / candidates 字段，可能不是宣称的那家协议）';
       return { ok: false, error: redact(reason) };
     }
-    return { ok: true, data: content, model: body.model, reqId: id };
+    return { ok: true, data: content, model: cfg.model, reqId: id };
   } catch (e) {
     const msg = String(e && e.message || e);
     if (/abort/i.test(msg)) {
@@ -483,8 +603,49 @@ try {
   }
 } catch (_) {}
 
+/* 读 CodeMirror 6 的完整文档。CM6 的 EditorView 挂在页面主世界的
+   DOM 节点上（content.cmView.rootView.view），隔离世界读不到；
+   所以用 scripting.executeScript 在 MAIN world 里取行模型全文。 */
+function readCM6Text(tabId) {
+  return new Promise((resolve) => {
+    try {
+      if (!EXT.scripting || !EXT.scripting.executeScript) { resolve(null); return; }
+      EXT.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: () => {
+          try {
+            const content = document.querySelector('.cm-editor .cm-content');
+            if (!content) return null;
+            const cv = content.cmView;
+            const view = cv && cv.rootView && cv.rootView.view;
+            const doc = view && view.state && view.state.doc;
+            return doc ? doc.toString() : null;
+          } catch (_) { return null; }
+        }
+      }, (res) => {
+        const err = EXT.runtime.lastError;
+        if (err) { resolve(null); return; }
+        const r = res && res[0] && res[0].result;
+        resolve(typeof r === 'string' ? r : null);
+      });
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
 EXT.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabId = sender.tab && sender.tab.id;
+
+  if (msg && msg.type === 'PTA_CM6_TEXT') {
+    if (tabId == null) { sendResponse({ ok: false, error: '拿不到标签页 ID' }); return false; }
+    readCM6Text(tabId).then((text) => {
+      if (text === null) sendResponse({ ok: false, error: '读不到编辑器内容' });
+      else sendResponse({ ok: true, text });
+    });
+    return true;
+  }
 
   if (msg && msg.type === 'PTA_PING') {
     sendResponse({
@@ -541,3 +702,36 @@ EXT.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   return false;
 });
+
+/* ---------- 工具栏按钮 ----------
+ * 面板默认藏在页面里：点一下工具栏图标弹出，再点一下收回。
+ * 没有 default_popup 的 action，点击才会触发 onClicked。 */
+try {
+  if (EXT.action && EXT.action.onClicked) {
+    EXT.action.onClicked.addListener((tab) => {
+      const tabId = tab && tab.id;
+      if (tabId == null) return;
+      EXT.tabs.sendMessage(tabId, { type: 'PTA_TOGGLE' }, () => {
+        /* 当前页面没有内容脚本（不是 pintia.cn）时这里会报
+           "Receiving end does not exist"，吞掉即可，按钮点击不报错。 */
+        void EXT.runtime.lastError;
+      });
+    });
+  }
+} catch (_) {}
+
+/* ---------- 快捷键 ----------
+ * 和点工具栏图标等价：Ctrl+Shift+Y 显示 / 隐藏面板。
+ * 快捷键可在 chrome://extensions/shortcuts 里自定义。 */
+try {
+  if (EXT.commands && EXT.commands.onCommand) {
+    EXT.commands.onCommand.addListener((command, tab) => {
+      if (command !== 'toggle-panel') return;
+      const tabId = tab && tab.id;
+      if (tabId == null) return;
+      EXT.tabs.sendMessage(tabId, { type: 'PTA_TOGGLE' }, () => {
+        void EXT.runtime.lastError;
+      });
+    });
+  }
+} catch (_) {}

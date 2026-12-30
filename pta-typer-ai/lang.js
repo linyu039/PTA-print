@@ -90,7 +90,7 @@
       match: /^kotlin(?![a-z])/i,
       probe: [/fun\s+main/, /readLine\s*\(\)/, /println\s*\(/, /val\s+\w+|var\s+\w+/],
       io: '用 readLine() 逐行读，或 generateSequence(::readLine).toList() 一次读全部；println 输出。',
-      tips: ['入口写 fun main() { }，不要写 class', '只用 Kotlin 标准库，不用 Java 生态的框架', '不要写注释，能一行解决就别拆'],
+      tips: ['入口写 fun main() { }，不要写 class', '只用 Kotlin 标准库，不用 Java 生态的框架', '不要写注释'],
       inRe: /readLine|Scanner|System\.in/, outRe: /println|print\s*\(/
     },
     {
@@ -124,7 +124,7 @@
       io: '严格按题目给的输入格式读：一行一个值、一行多个值还是多行都要对上（a, b = map(int, input().split()) 这类写法最省事），print 输出。',
       tips: [
         '不要写 main 函数、不要写 if __name__ == "__main__" 那套壳',
-        '能一行写完就别拆两行；能用 sum/max/min/sorted/divmod/enumerate/zip 就别手写循环',
+        '能用 sum/max/min/sorted/divmod/enumerate/zip 就别手写循环',
         '不要写异常处理、不要打印中间过程、不要留调试代码；通常 5 到 15 行'
       ],
       inRe: /\binput\s*\(|sys\.stdin|open\s*\(\s*0/, outRe: /\bprint\s*\(|sys\.stdout/
@@ -150,7 +150,7 @@
       match: /^swift(?![a-z])/i,
       probe: [/import\s+Foundation/, /readLine\s*\(\)/, /print\s*\(/, /let\s+\w+\s*=|guard\s+let/],
       io: '用 readLine() 逐行读（FileHandle.standardInput 一次读完也行），print 输出。',
-      tips: ['import Foundation 一行就够', '入口直接写顶层代码，不要写 class / struct 壳', '不要写注释，能一行解决就别拆'],
+      tips: ['import Foundation 一行就够', '入口直接写顶层代码，不要写 class / struct 壳', '不要写注释'],
       inRe: /readLine|FileHandle\.standardInput/, outRe: /print\s*\(/
     },
     {
@@ -166,7 +166,7 @@
       match: /^ruby(?![a-z])/i,
       probe: [/gets\b/, /puts\s/, /STDIN\./, /\.each\s+do/, /def\s+\w+/],
       io: '用 gets / STDIN.read 读入，split 切分；puts / print 输出。',
-      tips: ['能一行写完就别拆；不要写 class、不要写模块', '只用标准库，不要 gem', '不要写注释，通常 5 到 15 行'],
+      tips: ['不要写 class、不要写模块', '只用标准库，不要 gem', '不要写注释，通常 5 到 15 行'],
       inRe: /gets\b|STDIN|ARGF/, outRe: /puts\b|print\b|p\s+\w/
     },
     {
@@ -198,7 +198,7 @@
       match: /^r(?![a-z+#])/i,
       probe: [/scan\s*\(/, /readLines\s*\(/, /cat\s*\(/, /function\s*\(/, /<-\s*/],
       io: '用 scan(file("stdin"), what = "") 或 readLines("stdin") 读入，cat / writeLines 输出（注意别打出 [1] 这类向量标记）。',
-      tips: ['用 cat(..., sep="\\n") 输出，不要用 print（会带引号和序号）', '不要加载额外包，只用 base R', '不要写注释，能一行就别拆'],
+      tips: ['用 cat(..., sep="\\n") 输出，不要用 print（会带引号和序号）', '不要加载额外包，只用 base R', '不要写注释'],
       inRe: /scan\s*\(|readLines|file\s*\(\s*["']stdin/, outRe: /cat\s*\(|writeLines|sprintf/
     },
     {
@@ -230,7 +230,7 @@
       match: /^(f#|fsharp)(?![a-z])/i,
       probe: [/\[<EntryPoint>\]/, /Console\.ReadLine/, /printfn/, /let\s+\w+\s*=/],
       io: '用 Console.ReadLine() 读行，Split 切分；printfn 输出。',
-      tips: ['入口用 [<EntryPoint>] let main argv = ...', '不要引 NuGet 包，只用 System + FSharp.Core', '不要写注释，能一行解决就别拆'],
+      tips: ['入口用 [<EntryPoint>] let main argv = ...', '不要引 NuGet 包，只用 System + FSharp.Core', '不要写注释'],
       inRe: /Console\.ReadLine|Console\.In/, outRe: /printfn|printf\b|Console\.Write/
     },
     {
@@ -465,17 +465,156 @@
     };
   }
 
+  /* 代码风格的两套可选提示词；用户在面板「提示词修改」里可以改，改完按当前选中的风格生效 */
+  const STYLE_PROMPTS = {
+    normal: '代码保持简洁，但按正常结构分行缩进：每条语句单独一行，函数、循环、条件体正常换行，不要把多条语句挤在同一行，单个物理行不要超过 100 个字符（横向滚动既难检查也难改）。',
+    compact: '代码要短 —— 这段代码之后要一个字一个字敲进编辑器：能合并的行就合并，不要为了「好看」拆行。'
+  };
+
   /* 通用收尾要求：所有语言都成立 */
   const GEN_TIPS = [
-    '代码要短 —— 这段代码之后要一个字一个字敲进编辑器：能合并的行就合并，不要为了「好看」拆行。',
-    '不写注释，不留调试输出，不写多余的函数 / 类 / 接口 / 异常处理。',
-    '只用这门语言的标准库（标准头文件），不要任何第三方依赖。'
+    STYLE_PROMPTS.normal,
+    '不写注释，不留调试输出，不写题目没要求的函数 / 类 / 接口 / 异常处理。',
+    '题目要求「定义函数 / 编写函数 / 实现函数」时，必须连函数定义头一起写全（按这门语言的定义写法，函数名、参数、返回内容都照题目说的来）—— 只写函数体等于没写。',
+    '只用这门语言的标准库（标准头文件），不要任何第三方依赖。',
+    '输出格式逐字符对齐样例：每行该换行就换行，行末不要多空格，不要输出任何提示文字。',
+    '输出里不要出现题解、思路、复杂度分析之类的话 —— 第一行就是代码，最后一行也是代码。',
+    '不要针对样例数据写死答案；判题会换数据，样例能过不等于测试点能过。'
   ];
 
-  function buildMessages(problemText, title, lang) {
+  /* 从题面里抠出样例块（输入 / 输出）。抠不到就返回空串，调用方自己跳过。 */
+  function extractSample(text, kind) {
+    const src = String(text || '');
+    const re = kind === 'in'
+      ? /(输入样例|样例输入|输入示例|示例输入|样例输入格式|input sample)/i
+      : /(输出样例|样例输出|输出示例|示例输出|output sample)/i;
+    const m = re.exec(src);
+    if (!m) return '';
+
+    let seg = src.slice(m.index + m[0].length, m.index + m[0].length + 600);
+    seg = seg.replace(/^\s*[:：]\s*/, '');
+    const out = [];
+    for (const line of seg.split('\n')) {
+      const t = line.replace(/\s+$/, '');
+      const s = t.trim();
+      if (!s) { if (out.length) break; else continue; }
+      if (/^(输入格式|输出格式|输入样例|输出样例|样例输入|样例输出|输入示例|输出示例|限制|数据范围|提示|注意)/.test(s)) break;
+      out.push(t);
+      if (out.length >= 12) break;
+    }
+    return out.join('\n');
+  }
+
+  function loc(text) {
+    return { inSample: extractSample(text, 'in'), outSample: extractSample(text, 'out') };
+  }
+
+  /* 提交前的静态自检：只挑高置信度的问题提示，不阻断。
+     目标是把「样例过了但判题非零」「格式错误」这两类挡在提交之前。 */
+  function lintCode(code, langKey, problemText) {
+    const s = String(code || '');
+    const L = get(langKey);
+    const out = [];
+    if (!s.trim()) return out;
+
+    const lines = s.split('\n').filter((x) => x.trim());
+    const firstLine = lines[0] || '';
+    const indentOf = (x) => (/^[ \t]*/.exec(x) || [''])[0].length;
+
+    /* 0) 结构完整性：首行就带缩进，说明 def / if / for 这类块头被删掉了
+          （PTA 上表现是 IndentationError → 非零返回） */
+    if (/^[ \t]+\S/.test(firstLine)) {
+      out.push({
+        level: 'severe',
+        text: '代码第一行就带缩进 —— 函数定义头（def / if / for 那一行）很可能丢了，直接提交会缩进错误'
+      });
+    }
+    if (L && String(L.family).startsWith('python') && lines.length > 1) {
+      /* 第 2 行比第 1 行更深，但第 1 行不是块头 → 被删掉了块头的那一行 */
+      if (indentOf(lines[1]) > indentOf(lines[0]) && !/[:{(\[]\s*$/.test(lines[0])) {
+        out.push({
+          level: 'severe',
+          text: '第 2 行比第 1 行缩进更深，可第 1 行不是 def / if / for 这类块头 —— 函数定义头大概率被删了'
+        });
+      }
+      const hasDef = /^\s*(?:async\s+)?def\s+\w+/m.test(s);
+      if (!hasDef && /^return\b/m.test(s)) {
+        out.push({ level: 'severe', text: '顶层出现 return，但整段没有 def —— 函数定义头丢了' });
+      }
+    }
+    /* 题目要求「定义函数」但代码里一个函数都没有 */
+    if (/定义.{0,6}函数|编写.{0,6}函数|实现.{0,6}函数|请编写函数/.test(String(problemText || '')) && L) {
+      const isPy = String(L.family).startsWith('python');
+      const hasDef = isPy
+        ? /^\s*(?:async\s+)?def\s+\w+/m.test(s)
+        : /^\s*(?!(?:return|if|for|while|switch|else|print|printf|cout|cin|scanf)\b)[A-Za-z_][\w:<>,\[\]\s*&]*\s+[A-Za-z_]\w*\s*\([^;]*\)\s*\{?\s*$/m.test(s);
+      if (!hasDef) {
+        out.push({ level: 'severe', text: '题目要求定义函数，但代码里没有函数定义 —— 判题会找不到函数' });
+      }
+    }
+
+    /* 1) 输出提示语：题目几乎都要求只输出答案 */
+    if (/(?:print|printf|puts|cout|console\.log|echo|writeln|println)\s*[(!]?\s*["'`][^"'`]{0,40}(请输入|输入|结果是|结果为|答案|样例|please|enter)/i.test(s)) {
+      out.push({ level: 'warn', text: '输出里像是有提示文字（「请输入」这类），判题一般要求只输出答案' });
+    }
+
+    /* 2) 第三方库：PTA 判题机只装标准库 */
+    if (/^\s*(?:import|from|using|require|#include)\s+(numpy|pandas|scipy|requests|matplotlib|torch|tensorflow|boost|seaborn|sklearn)/im.test(s)) {
+      out.push({ level: 'warn', text: '用了第三方库，PTA 判题机通常没有装（只能标准库）' });
+    }
+
+    /* 3) Python 新语法：PTA 上常见的是 3.6 / 3.8 */
+    if (L && String(L.family).startsWith('python')) {
+      if (/\b(?:list|dict|tuple|set)\[/.test(s)) {
+        out.push({ level: 'warn', text: '用了 list[int] 这类 3.9+ 的内建泛型，PTA 的 Python 可能是 3.6/3.8' });
+      }
+      if (/^\s*match\s+[^\n]*:\s*$/m.test(s)) {
+        out.push({ level: 'warn', text: '用了 match 语句（3.10+），PTA 上大概率跑不了' });
+      }
+      if (/:=/.test(s)) {
+        out.push({ level: 'warn', text: '用了海象运算符 :=（3.8+），老判题机会报语法错' });
+      }
+      if (/print\s*\([^)]*,\s*end\s*=\s*['"]{2}\s*\)/.test(s)) {
+        out.push({ level: 'info', text: 'print 用了 end=""，确认题目确实不要求每行换行' });
+      }
+    }
+
+    /* 4) 样例硬编码：把样例输出写死在 print 里 */
+    const smp = loc(problemText);
+    if (smp.outSample) {
+      for (const line of smp.outSample.split('\n')) {
+        const t = line.trim();
+        if (t.length < 4) continue;
+        const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp('(?:print|puts|echo|console\\.log|printf|cout)\\s*\\(?\\s*["\'`]' + esc + '["\'`]');
+        if (re.test(s)) {
+          out.push({ level: 'warn', text: '代码里直接写了样例输出「' + t.slice(0, 16) + '」，判题换数据就会错' });
+          break;
+        }
+      }
+    }
+
+    /* 5) 读入次数明显不够：只在样例输入是多行时才提示 */
+    if (smp.inSample && L && String(L.family).startsWith('python')) {
+      const inLines = smp.inSample.split('\n').map((x) => x.trim()).filter(Boolean).length;
+      const reads = (s.match(/\binput\s*\(/g) || []).length;
+      const bulk = /sys\.stdin|stdin\.read|read\(\)/.test(s);
+      if (inLines >= 2 && reads === 1 && !bulk) {
+        out.push({ level: 'info', text: '样例输入是 ' + inLines + ' 行，但代码只读了一次 input()，确认读够' });
+      }
+    }
+
+    return out;
+  }
+
+  function buildMessages(problemText, title, lang, opts) {
     const L = (lang && lang.key) ? lang : (get(lang) || AUTO);
     const auto = L.key === 'auto';
     const name = auto ? '（未指定语言）' : L.name;
+    const stylePrompt = (opts && typeof opts.stylePrompt === 'string' && opts.stylePrompt.trim())
+      ? opts.stylePrompt.trim()
+      : STYLE_PROMPTS.normal;
+    const genTips = [stylePrompt].concat(GEN_TIPS.slice(1));
 
     const sys = [
       auto
@@ -485,8 +624,8 @@
       '',
       '硬性要求：',
       auto
-        ? '1. 只输出代码本身。不要解释，不要 ``` 代码块标记，不要「以下是代码」之类的开场白。语言按下面第 2 条选。'
-        : `1. 只输出 ${name} 代码本身。不要解释，不要 \`\`\` 代码块标记，不要「以下是代码」之类的开场白。`,
+        ? '1. 只输出代码本身：第一行就是代码，最后一行也是代码。不要解释，不要 ``` 代码块标记，不要「以下是代码」之类的开场白。语言按下面第 2 条选。'
+        : `1. 只输出 ${name} 代码本身：第一行就是代码，最后一行也是代码。不要解释，不要 \`\`\` 代码块标记，不要「以下是代码」之类的开场白。`,
       auto
         ? '2. 用这道题最常见、判题环境最稳的语言：默认 C++（#include <bits/stdc++.h>、int main、cin/cout）；题目明确要求 Python 就写 Python 3。'
         : `2. ${L.io}`,
@@ -499,7 +638,7 @@
       '7. 题目里如果写了「使用循环」「不能用公式」这类约束，必须遵守，判题器可能会检查源码。',
       '8. 变量名用正常英文，不要用拼音。',
       '',
-      ((L.tips && L.tips.length) ? L.tips.concat(GEN_TIPS) : GEN_TIPS).map((x) => '· ' + x).join('\n')
+      ((L.tips && L.tips.length) ? L.tips.concat(genTips) : genTips).map((x) => '· ' + x).join('\n')
     ].join('\n');
 
     const user = [
@@ -509,8 +648,8 @@
       problemText,
       '',
       auto
-        ? '请给出完整、可直接提交的代码。记住：越短越好，不写注释、不留调试代码。'
-        : `请给出完整、可直接提交的 ${name} 代码。记住：越短越好，不写注释、不留调试代码。`
+        ? '请给出完整、可直接提交的代码。记住：不写注释、不留调试代码。'
+        : `请给出完整、可直接提交的 ${name} 代码。记住：不写注释、不留调试代码。`
     ].join('\n');
 
     return [
@@ -534,22 +673,30 @@
     /* 剥开头的自然语言行。判据只有两条：
          1) 中文行且几乎不含代码标点（或明显是「以下是代码」这种话术）；
          2) 英文客套句（Here is / Sure / Below ...）。
-       代码行（#include <stdio.h>、public class Main {）不会被误伤。 */
+       代码行（#include <stdio.h>、public class Main {、def f():、if x:）一律不动 ——
+       冒号结尾的 Python 块头（def/if/for/while/class）是最容易被误删的一类。 */
+    const CODE_HEAD = /^(?:#!|#include|#define|#import|#pragma|@|def\b|class\b|async\s+def\b|if\b|elif\b|else\b|for\b|while\b|try\b|except\b|finally\b|with\b|match\b|case\b|lambda\b|return\b|yield\b|import\b|from\b|pass\b|break\b|continue\b|global\b|nonlocal\b|assert\b|del\b|raise\b|public\b|private\b|protected\b|static\b|final\b|abstract\b|interface\b|enum\b|struct\b|typedef\b|namespace\b|template\b|using\b|func\b|fn\b|impl\b|pub\b|package\b|module\b|program\b|procedure\b|begin\b|end\b|select\b|insert\b|update\b|delete\b|create\b|var\b|const\b|let\b|sub\b|function\b|echo\b|print\b|printf\b|cout\b|console\.|puts\b|read\b|scanf\b|cin\b|system\.out|fmt\.)\s*/i;
+
     const isTalk = (line) => {
       const x = line.trim();
       if (!x) return true;
+      if (CODE_HEAD.test(x)) return false;                       // 明确是代码，绝不删
       if (/[\u4e00-\u9fa5]/.test(x)) {
         const heavy = /[;{}=<>()[\]]/.test(x);
         return !heavy || /^(以下|下面|这是|这里是|好的|当然|代码|说明|解释|注意|实现|思路|给你)/.test(x);
       }
-      if (/^(here|sure|certainly|below|the following|this is|okay|ok)\b/i.test(x)) return true;
-      if (/[:：]\s*$/.test(x) && !/[;{}=]/.test(x)) return true;
+      if (/^(here|sure|certainly|below|the following|this is|okay|ok|note|explanation|output|the code|above)\b/i.test(x)) return true;
+      /* 英文冒号结尾当话术：只在短、且不像函数调用/赋值时 */
+      if (/[:：]\s*$/.test(x) && x.length <= 40 && !/[;{}[\]=(]/.test(x)) return true;
       return false;
     };
     const lines = t.split('\n');
+    const isComment = (x) => /^\s*(?:\/\/|#|\/\*|\*|--|<!--)/.test(x);
     let cut = 0;
-    while (cut < lines.length && cut < 6 && isTalk(lines[cut])) cut++;
-    t = lines.slice(cut).join('\n');
+    while (cut < lines.length && cut < 12 && isTalk(lines[cut])) cut++;
+    let end = lines.length;
+    while (end > cut + 1 && isTalk(lines[end - 1]) && !isComment(lines[end - 1])) end--;
+    t = lines.slice(cut, end).join('\n');
 
     t = t.replace(/^\s*```[a-zA-Z0-9+#._-]*\s*$/gm, '').replace(/\n{4,}/g, '\n\n\n').trim();
     return t ? t + '\n' : '';
@@ -584,6 +731,7 @@
     LANGS,
     AUTO,
     GEN_TIPS,
+    STYLE_PROMPTS,
     get,
     matchLang,
     detectFromCode,
@@ -591,6 +739,9 @@
     buildMessages,
     cleanCode,
     looksLikeCode,
+    lintCode,
+    extractSample,
+    samples: loc,
     /* 面板下拉用：自动 + 全部语言（按名字排序） */
     pickerOptions() {
       const opts = [{ value: 'auto', label: '自动识别' }];
